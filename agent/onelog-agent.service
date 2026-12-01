@@ -1,0 +1,21 @@
+[Unit]
+Description=OneLog host log collector
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=onelog
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/bin/vector --config /etc/onelog/host/vector.json
+StateDirectory=onelog
+StateDirectoryMode=0700
+CPUQuota=20%
+MemoryMax=256M
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

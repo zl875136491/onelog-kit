@@ -1,0 +1,6 @@
+.env
+agent.env
+bundle/
+*.key
+*.crt
+__pycache__/

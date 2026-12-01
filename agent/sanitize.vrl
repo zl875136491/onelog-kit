@@ -1,0 +1,116 @@
+input_format = if exists(.onelog.input_format) { string!(.onelog.input_format) } else { "docker_json" }
+raw = string!(.message)
+received_time = if is_timestamp(.timestamp) { .timestamp } else { now() }
+stream = input_format
+identity_time = ""
+if input_format == "docker_json" {
+  envelope = parse_json!(raw)
+  raw = string!(envelope.log)
+  identity_time = string!(envelope.time)
+  received_time = parse_timestamp!(identity_time, format: "%+")
+  history_since = if exists(.onelog.history_since) { string!(.onelog.history_since) } else { get_env_var!("ONELOG_HISTORY_SINCE") }
+  history_until = if exists(.onelog.history_end) { string!(.onelog.history_end) } else { get_env_var!("ONELOG_HISTORY_END") }
+  since = parse_timestamp!(history_since, format: "%+")
+  history_end = parse_timestamp!(history_until, format: "%+")
+  min_offset = if exists(.onelog.history_offset) { to_int!(.onelog.history_offset) } else { to_int!(get_env_var!("ONELOG_HISTORY_OFFSET")) }
+  if received_time < since || (received_time <= history_end && (to_int(.offset) ?? 0) < min_offset) {
+    abort
+  }
+  stream = string(envelope.stream) ?? "stdout"
+}
+
+payload, parse_error = parse_json(raw)
+is_structured = parse_error == null && is_object(payload)
+if !is_structured {
+  payload = {}
+}
+message = if is_structured { string(payload.message) ?? string(payload.msg) ?? "结构化日志" } else { raw }
+event_time = parse_timestamp(string(payload.timestamp) ?? "", format: "%+") ?? received_time
+log_type = if is_structured { "app_json" } else { "app_text" }
+level = upcase(string(payload.level) ?? "INFO")
+nginx_status = 0
+nginx_route = ""
+if !is_structured {
+  inferred = parse_regex(message, r'\b(?P<level>FATAL|ERROR|WARN|INFO|DEBUG|TRACE)\b') ?? {}
+  level = string(inferred.level) ?? "INFO"
+  if input_format == "journald" && !exists(inferred.level) {
+    priority = to_int(.PRIORITY) ?? 6
+    level = if priority <= 2 { "FATAL" } else if priority == 3 { "ERROR" } else if priority == 4 { "WARN" } else if priority == 7 { "DEBUG" } else { "INFO" }
+  }
+}
+
+if input_format == "nginx_access" || input_format == "nginx_error" {
+  parsed = if input_format == "nginx_access" {
+    parse_nginx_log(raw, format: "combined") ?? {}
+  } else {
+    parse_nginx_log(raw, format: "error") ?? {}
+  }
+  if is_empty(parsed) { abort }
+  event_time = if is_timestamp(parsed.timestamp) { parsed.timestamp } else { received_time }
+  log_type = input_format
+  request = parse_regex(string(parsed.request) ?? "", r'^(?P<method>[A-Z]+) (?P<target>\S+)(?: HTTP/\d+(?:\.\d+)?)?$') ?? {}
+  target = string(request.target) ?? ""
+  path = if starts_with(target, "/") && !starts_with(target, "//") { string!(split(target, "?")[0]) } else { "" }
+  method = string(request.method) ?? ""
+  summary = strip_whitespace(method + " " + path)
+  if input_format == "nginx_access" {
+    nginx_status = to_int!(parsed.status)
+    nginx_route = path
+    level = if nginx_status >= 500 && nginx_status <= 599 { "ERROR" } else if nginx_status >= 400 && nginx_status <= 499 { "WARN" } else { "INFO" }
+    message = strip_whitespace(summary + " " + to_string(nginx_status))
+  } else {
+    severity = downcase(string(parsed.severity) ?? "")
+    level = if includes(["emerg", "alert", "crit"], severity) { "FATAL" } else if severity == "error" { "ERROR" } else if severity == "warn" { "WARN" } else if severity == "debug" { "DEBUG" } else { "INFO" }
+    message = string(parsed.message) ?? "NGINX error"
+    if summary != "" { message = message + " (" + summary + ")" }
+  }
+}
+
+message = replace(message, r'\x1b\[[0-9;]*[a-zA-Z]', "")
+message = replace(message, r'(?i)\b(?:bearer|basic)\s+[a-z0-9+/_=.~-]+', "[REDACTED]")
+message = replace(message, r'(?i)\b(?:set-cookie|cookie)["\x27]?\s*[:=][^\r\n]*', "cookie=[REDACTED]")
+message = replace(message, r'(?i)\b(?:passwd|password|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|authorization)["\x27]?\s*[:=]\s*(?:"[^"\r\n]*"|\x27[^\x27\r\n]*\x27|[^\s,&;}]+)', "credential=[REDACTED]")
+message = replace(message, r'\?[A-Za-z0-9_%.-]+=[^\s"<>]*', "?[REDACTED]")
+message = replace(message, r'\b(?:1[3-9][0-9]{9}|[0-9]{17}[0-9Xx])\b', "[REDACTED]")
+message = replace(message, r'[\r\n]+$', "")
+
+app_id = if exists(.onelog.app_id) { string!(.onelog.app_id) } else { get_env_var!("ONELOG_APP_ID") }
+env = if exists(.onelog.env) { string!(.onelog.env) } else { get_env_var!("ONELOG_ENV") }
+agent_id = if exists(.onelog.agent_id) { string!(.onelog.agent_id) } else { get_env_var!("ONELOG_AGENT_ID") }
+source_id = if exists(.onelog.source_id) { string!(.onelog.source_id) } else { get_env_var!("ONELOG_SOURCE_ID") }
+if !includes(["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"], level) {
+  level = "INFO"
+}
+
+if input_format != "docker_json" {
+  identity_time = to_string!(event_time) + ":" + (to_string(.offset) ?? "")
+}
+id = sha2(join!([app_id, env, agent_id, source_id, stream, identity_time, message], separator: "\n"), variant: "SHA-256")
+. = {
+  "schema_version": 1,
+  "app_id": app_id,
+  "env": env,
+  "agent_id": agent_id,
+  "source_id": source_id,
+  "event_id": id,
+  "event_time": event_time,
+  "collected_at": now(),
+  "stream": stream,
+  "log_type": log_type,
+  "level": level,
+  "message": message,
+  "request_completed": input_format == "nginx_access" || payload.event == "http_request_completed",
+  "stack_continuation": includes(["docker_json", "file", "journald"], input_format) && !is_structured && match(raw, r'^(?:[ \t]+(?:at\s|\S+\.go:)|Caused by:|Suppressed:|[ \t]+\.\.\. [0-9]+ more)'),
+}
+
+status = if input_format == "nginx_access" { nginx_status } else { to_int(payload.status) ?? 0 }
+if status >= 100 && status <= 599 { .status = status }
+latency = to_float(payload.latency_ms) ?? -1.0
+if latency >= 0.0 { .latency_ms = latency }
+route = if input_format == "nginx_access" { nginx_route } else { string(payload.route) ?? "" }
+if match(route, r'^/[a-zA-Z0-9_./:{}-]{0,127}$') { .route = route }
+trace = string(payload.trace_id) ?? ""
+if match(trace, r'^[a-fA-F0-9]{16,32}$') { .trace_id = trace }
+if includes(["admin_login", "permission_change"], payload.audit_action) {
+  .audit_action = payload.audit_action
+}
